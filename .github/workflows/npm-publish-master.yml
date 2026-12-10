@@ -1,5 +1,7 @@
 name: Publish npm package
 
+# v3 installs and packs with pnpm and publishes the tarball with npm. See README.md.
+
 on:
   workflow_call:
     inputs:
@@ -24,12 +26,18 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       REGISTRY: https://registry.npmjs.org
+      # Changing the version makes the manifest disagree with the lockfile, and pnpm would
+      # then reinstall before every `pnpm run`. See README.md.
+      PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'false'
     outputs:
       version: ${{ steps.version.outputs.next }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.repository.default_branch }}
+
+      # Must come before setup-node; reads the version from packageManager.
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v6
         with:
@@ -45,8 +53,8 @@ jobs:
         with:
           labels: ${{ inputs.labels }}
 
-      - name: Clean npm install
-        run: npm ci
+      - name: Clean pnpm install
+        run: pnpm install --frozen-lockfile
 
       - uses: actions/setup-node@v6
         with:
@@ -77,8 +85,15 @@ jobs:
           echo "Registry latest is $CURRENT, publishing $NEXT ($BUMP)"
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
 
+      # pnpm pack runs prepack and prepare but not prepublishOnly, so that one is run first.
+      - name: Pack with pnpm
+        run: |
+          pnpm run --if-present prepublishOnly
+          pnpm pack --out "$RUNNER_TEMP/package.tgz"
+
+      # Publishing a tarball runs no lifecycle scripts: the build already ran during pack.
       - name: Publish npm version
-        run: npm publish --registry="$REGISTRY"
+        run: npm publish "$RUNNER_TEMP/package.tgz" --registry="$REGISTRY"
 
       - name: Tag published version
         env:

@@ -1,5 +1,7 @@
 name: Publish npm preview from a workspace
 
+# v3 installs and packs with pnpm and publishes the tarball with npm. See README.md.
+
 on:
   workflow_call:
     inputs:
@@ -8,7 +10,9 @@ on:
         required: true
         type: string
       pin-dependency:
-        description: Optional name@version written into the workspace dependencies without reinstalling.
+        description: >
+          Optional name@version written into the workspace dependencies without reinstalling.
+          Required for every workspace: dependency the package has.
         required: false
         type: string
         default: ''
@@ -28,10 +32,17 @@ jobs:
     env:
       REGISTRY: https://registry.npmjs.org
       WORKSPACE: ${{ inputs.workspace }}
+      # The pin and the version stamp make the manifest disagree with the lockfile, and pnpm
+      # would then reinstall before every `pnpm run`, replacing the sibling's workspace link
+      # with the registry copy the pin names. See README.md.
+      PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'false'
     outputs:
       version: ${{ steps.version.outputs.next }}
     steps:
       - uses: actions/checkout@v6
+
+      # Must come before setup-node; reads the version from packageManager.
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v6
         with:
@@ -43,11 +54,14 @@ jobs:
         with:
           package-dir: ${{ inputs.workspace }}
 
-      - name: Clean npm install
-        run: npm ci
+      - name: Clean pnpm install
+        run: pnpm install --frozen-lockfile
 
+      # Rewrites the manifest only. It must not be pnpm add, which would replace the
+      # workspace link with a registry copy.
       - name: Pin sibling dependency
         if: inputs.pin-dependency != ''
+        working-directory: ${{ inputs.workspace }}
         env:
           PIN: ${{ inputs.pin-dependency }}
         run: |
@@ -57,15 +71,32 @@ jobs:
             echo "::error::pin-dependency must be name@version, got '$PIN'."
             exit 1
           fi
-          npm pkg set "dependencies.$NAME=$VERSION" --workspace="$WORKSPACE"
+          npm pkg set "dependencies.$NAME=$VERSION"
           echo "Pinned $NAME to $VERSION in $WORKSPACE"
+
+      # pnpm pack rewrites workspace:* to the sibling's own version, which is the
+      # 0.0.0-managed placeholder and does not exist on the registry.
+      - name: Require every workspace dependency to be pinned
+        working-directory: ${{ inputs.workspace }}
+        run: |
+          node -e '
+            const pkg = require(`${process.cwd()}/package.json`)
+            const unpinned = ["dependencies", "optionalDependencies", "peerDependencies"]
+              .flatMap((field) => Object.entries(pkg[field] || {}).map(([name, range]) => ({ field, name, range })))
+              .filter(({ range }) => String(range).startsWith("workspace:"))
+            for (const { field, name, range } of unpinned) {
+              console.log(`::error::${field}.${name} is ${range}. Publish ${name} first and pass its version as pin-dependency.`)
+            }
+            if (unpinned.length) process.exit(1)
+          '
 
       - name: Resolve preview version from branch and commit
         id: version
+        working-directory: ${{ inputs.workspace }}
         run: |
           SEGMENT="$(printf '%s' "$GITHUB_REF_NAME" | sed 's/[^a-zA-Z0-9]/-/g')"
           NEXT="0.0.0-${SEGMENT}-${GITHUB_SHA::7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          npm pkg set version="$NEXT" --workspace="$WORKSPACE"
+          npm pkg set version="$NEXT"
           echo "Publishing $NEXT under the preview dist-tag"
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
 
@@ -78,13 +109,22 @@ jobs:
       - name: Clear install credentials before publishing
         run: ': > .npmrc'
 
+      # pnpm pack runs prepack and prepare but not prepublishOnly, so that one is run first.
+      - name: Pack with pnpm
+        working-directory: ${{ inputs.workspace }}
+        run: |
+          pnpm run --if-present prepublishOnly
+          pnpm pack --out "$RUNNER_TEMP/package.tgz"
+
+      # Publishing a tarball runs no lifecycle scripts: the build already ran during pack.
       - name: Publish npm version
-        run: npm publish --workspace="$WORKSPACE" --registry="$REGISTRY" --tag=preview
+        run: npm publish "$RUNNER_TEMP/package.tgz" --registry="$REGISTRY" --tag=preview
 
       - name: Show install command
+        working-directory: ${{ inputs.workspace }}
         run: |
-          PACKAGE="$(node -p "const p = require(require('path').resolve(process.env.WORKSPACE, 'package.json')); p.name + '@' + p.version")"
+          PACKAGE="$(node -p "const p = require(process.cwd() + '/package.json'); p.name + '@' + p.version")"
           {
             printf '### Install preview\n\n'
-            printf '~~~sh\nnpm install %s\n~~~\n' "$PACKAGE"
+            printf '~~~sh\npnpm add %s\n~~~\n' "$PACKAGE"
           } >> "$GITHUB_STEP_SUMMARY"

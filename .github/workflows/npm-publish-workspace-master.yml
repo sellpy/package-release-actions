@@ -1,6 +1,6 @@
 name: Publish npm package from a workspace
 
-# The default-branch publish path for one workspace of a monorepo. Same contract as
+# The default-branch publish path for one workspace of a pnpm monorepo. Same contract as
 # npm-publish-master.yml — the registry is the source of truth for the released version,
 # publish happens before the tag — resolved against a workspace directory rather than the
 # repo root.
@@ -28,7 +28,7 @@ on:
           Optional name@version written into this workspace's dependencies before publishing,
           for a sibling package published earlier in the same run. Only the manifest is
           changed — nothing is installed — so the build keeps resolving the sibling through
-          the workspace. See README.md.
+          the workspace. Required for every workspace: dependency. See README.md.
         required: false
         type: string
         default: ''
@@ -47,6 +47,10 @@ jobs:
     env:
       REGISTRY: https://registry.npmjs.org
       WORKSPACE: ${{ inputs.workspace }}
+      # The pin and the version stamp make the manifest disagree with the lockfile, and pnpm
+      # would then reinstall before every `pnpm run`, replacing the sibling's workspace link
+      # with the registry copy the pin names. See README.md.
+      PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'false'
     outputs:
       version: ${{ steps.version.outputs.next }}
     steps:
@@ -54,6 +58,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.repository.default_branch }}
+
+      # Must come before setup-node; reads the version from packageManager.
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v6
         with:
@@ -66,10 +73,9 @@ jobs:
         with:
           package-dir: ${{ inputs.workspace }}
 
-      # npm ci runs at the repo root, installing every workspace, and against whatever
-      # .npmrc the calling repo commits. See README.md for why that order matters.
-      - name: Clean npm install
-        run: npm ci
+      # Installs every workspace from the root, against whatever .npmrc the calling repo commits.
+      - name: Clean pnpm install
+        run: pnpm install --frozen-lockfile
 
       # Pinned to the same tag as this workflow. The two are released together, so bump
       # both when cutting a new major. A './'-relative path cannot be used here: inside a
@@ -80,10 +86,11 @@ jobs:
         with:
           labels: ${{ inputs.labels }}
 
-      # Rewrites the manifest only. It must not reinstall: doing so replaces the workspace
+      # Rewrites the manifest only. It must not be pnpm add: that replaces the workspace
       # link with a registry copy and silently degrades the build. See README.md.
       - name: Pin sibling dependency
         if: inputs.pin-dependency != ''
+        working-directory: ${{ inputs.workspace }}
         env:
           PIN: ${{ inputs.pin-dependency }}
         run: |
@@ -93,8 +100,24 @@ jobs:
             echo "::error::pin-dependency must be name@version, got '$PIN'."
             exit 1
           fi
-          npm pkg set "dependencies.$NAME=$VERSION" --workspace="$WORKSPACE"
+          npm pkg set "dependencies.$NAME=$VERSION"
           echo "Pinned $NAME to $VERSION in $WORKSPACE"
+
+      # pnpm pack rewrites workspace:* to the sibling's own version, which is the
+      # 0.0.0-managed placeholder and does not exist on the registry.
+      - name: Require every workspace dependency to be pinned
+        working-directory: ${{ inputs.workspace }}
+        run: |
+          node -e '
+            const pkg = require(`${process.cwd()}/package.json`)
+            const unpinned = ["dependencies", "optionalDependencies", "peerDependencies"]
+              .flatMap((field) => Object.entries(pkg[field] || {}).map(([name, range]) => ({ field, name, range })))
+              .filter(({ range }) => String(range).startsWith("workspace:"))
+            for (const { field, name, range } of unpinned) {
+              console.log(`::error::${field}.${name} is ${range}. Publish ${name} first and pass its version as pin-dependency.`)
+            }
+            if (unpinned.length) process.exit(1)
+          '
 
       - uses: actions/setup-node@v6
         with:
@@ -109,10 +132,11 @@ jobs:
 
       - name: Resolve next version from registry
         id: version
+        working-directory: ${{ inputs.workspace }}
         env:
           BUMP: ${{ steps.bump.outputs.bump }}
         run: |
-          NAME="$(node -p "require('./$WORKSPACE/package.json').name")"
+          NAME="$(node -p "require(process.cwd() + '/package.json').name")"
           # The read is pinned to the registry explicitly. Left unpinned it would follow
           # any scoped registry override in .npmrc or package.json, so once a package is
           # published to more than one registry the bump could be computed from the wrong
@@ -123,16 +147,24 @@ jobs:
             echo "::error::$NAME has no valid latest dist-tag on $REGISTRY. Publish the first version or restore latest before retrying."
             exit 1
           fi
-          npm pkg set version="$CURRENT" --workspace="$WORKSPACE"
-          npm version --no-git-tag-version --allow-same-version --workspaces-update=false "$BUMP" --workspace="$WORKSPACE" > /dev/null
-          # Read back rather than parsed from npm version's output, which prefixes the
-          # workspace name when --workspace is used.
-          NEXT="$(node -p "require('./$WORKSPACE/package.json').version")"
+          # npm sees no npm workspaces in a pnpm repo, so inside the workspace directory
+          # these touch this one manifest and nothing else.
+          npm pkg set version="$CURRENT"
+          npm version --no-git-tag-version --allow-same-version "$BUMP" > /dev/null
+          NEXT="$(node -p "require(process.cwd() + '/package.json').version")"
           echo "Registry latest for $NAME is $CURRENT, publishing $NEXT ($BUMP)"
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
 
+      # pnpm pack runs prepack and prepare but not prepublishOnly, so that one is run first.
+      - name: Pack with pnpm
+        working-directory: ${{ inputs.workspace }}
+        run: |
+          pnpm run --if-present prepublishOnly
+          pnpm pack --out "$RUNNER_TEMP/package.tgz"
+
+      # Publishing a tarball runs no lifecycle scripts: the build already ran during pack.
       - name: Publish npm version
-        run: npm publish --workspace="$WORKSPACE" --registry="$REGISTRY"
+        run: npm publish "$RUNNER_TEMP/package.tgz" --registry="$REGISTRY"
 
       # Publish first, tag second. The publish is the irreversible step and the registry
       # is what the next run reads, so a failure here leaves no stale state: the next run

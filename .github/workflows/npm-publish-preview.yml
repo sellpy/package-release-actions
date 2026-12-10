@@ -1,6 +1,7 @@
 name: Publish npm preview build
 
-# Callers configure npm trusted publishing and grant id-token: write. See README.md.
+# Callers configure npm trusted publishing and grant id-token: write. v3 installs and packs
+# with pnpm and publishes the tarball with npm. See README.md.
 
 on:
   workflow_call:
@@ -19,10 +20,16 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       REGISTRY: https://registry.npmjs.org
+      # Changing the version makes the manifest disagree with the lockfile, and pnpm would
+      # then reinstall before every `pnpm run`. See README.md.
+      PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'false'
     outputs:
       version: ${{ steps.version.outputs.next }}
     steps:
       - uses: actions/checkout@v6
+
+      # Must come before setup-node; reads the version from packageManager.
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v6
         with:
@@ -32,8 +39,8 @@ jobs:
       - name: Require a build hook where there is a build to run
         uses: sellpy/package-release-actions/require-build-hook@v1
 
-      - name: Clean npm install
-        run: npm ci
+      - name: Clean pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Resolve preview version from branch and commit
         id: version
@@ -42,7 +49,7 @@ jobs:
           # like int-2497/urbify would otherwise produce an invalid version.
           SEGMENT="$(printf '%s' "$GITHUB_REF_NAME" | sed 's/[^a-zA-Z0-9]/-/g')"
           NEXT="0.0.0-${SEGMENT}-${GITHUB_SHA::7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          npm version --no-git-tag-version --allow-same-version "$NEXT" > /dev/null
+          npm pkg set version="$NEXT"
           echo "Publishing $NEXT under the $SEGMENT dist-tag"
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
           echo "tag=$SEGMENT" >> "$GITHUB_OUTPUT"
@@ -56,15 +63,22 @@ jobs:
       - name: Clear install credentials before publishing
         run: ': > .npmrc'
 
+      # pnpm pack runs prepack and prepare but not prepublishOnly, so that one is run first.
+      - name: Pack with pnpm
+        run: |
+          pnpm run --if-present prepublishOnly
+          pnpm pack --out "$RUNNER_TEMP/package.tgz"
+
+      # Publishing a tarball runs no lifecycle scripts: the build already ran during pack.
       - name: Publish npm version
         env:
           TAG: ${{ steps.version.outputs.tag }}
-        run: npm publish --registry="$REGISTRY" --tag="$TAG"
+        run: npm publish "$RUNNER_TEMP/package.tgz" --registry="$REGISTRY" --tag="$TAG"
 
       - name: Show install command
         run: |
           PACKAGE="$(node -p "const p = require('./package.json'); p.name + '@' + p.version")"
           {
             printf '### Install preview\n\n'
-            printf '~~~sh\nnpm install %s\n~~~\n' "$PACKAGE"
+            printf '~~~sh\npnpm add %s\n~~~\n' "$PACKAGE"
           } >> "$GITHUB_STEP_SUMMARY"

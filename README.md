@@ -22,6 +22,50 @@ enabled. That is the only reason it is public: it is an internal tool, built aro
 conventions, and it is unlikely to be useful outside them. No support or stability promises
 are made to anyone outside Sellpy, and issues or pull requests from outside are not expected.
 
+## Versions
+
+| Tag   | Package manager | Publishing                    |
+| ----- | --------------- | ----------------------------- |
+| `@v1` | npm             | `NPM_TOKEN`                   |
+| `@v2` | npm             | npm trusted publishing (OIDC) |
+| `@v3` | pnpm            | npm trusted publishing (OIDC) |
+
+`@v2` stays for repos that still use npm. The workflow filenames, inputs, outputs and
+permissions are the same in `@v2` and `@v3`.
+
+## When migrating to v3
+
+1. Migrate the repo to pnpm first: a committed `pnpm-lock.yaml` and a `packageManager` field
+   in the root `package.json`, which `pnpm/action-setup` reads to pick the pnpm version.
+2. Change the workflow reference from `@v2` to `@v3`, keeping the filename.
+3. Workspace repos: pass `pin-dependency` for every `workspace:` dependency of a published
+   package. See [pnpm workspaces](#pnpm-workspaces).
+
+Nothing changes on npm. Trusted publishers are configured against the calling workflow,
+which keeps its filename.
+
+### How v3 publishes
+
+pnpm installs and packs, and npm publishes the tarball:
+
+- `pnpm install --frozen-lockfile` replaces `npm ci`, so the run honours `pnpm-lock.yaml`.
+- `pnpm pack` builds the tarball. It runs `prepack` and `prepare`, rewrites `workspace:`
+  ranges, and strips `packageManager` and the publish lifecycle scripts from the packed
+  manifest. It does not run `prepublishOnly`, so the workflow runs that hook itself before
+  packing. That keeps every hook `require-build-hook` accepts working.
+- `npm publish <tarball>` uploads it through the same trusted-publishing path as `@v2`.
+  Publishing a tarball runs no lifecycle scripts, so the build does not run twice.
+- `npm pkg set` and `npm version` still edit the manifest. npm finds no npm workspaces in
+  a pnpm repo, so run inside a workspace directory they edit that one manifest and nothing
+  else.
+- `PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN` is `false` for the whole job. Once the version stamp
+  or a pin changes a manifest, it no longer matches the lockfile, and pnpm would otherwise
+  reinstall before any `pnpm run`, including one a `prepack` hook makes. In a workspace
+  that install replaces the pinned sibling's link with a registry copy. See
+  [The pin rewrites the manifest and must not install](#the-pin-rewrites-the-manifest-and-must-not-install).
+
+The preview summaries print `pnpm add` instead of `npm install`.
+
 ## When migrating to v2
 
 `@v1` keeps token-based publishing. `@v2` uses npm trusted publishing (OIDC):
@@ -104,7 +148,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-master.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-master.yml@v3
     with:
       labels: ${{ toJSON(github.event.pull_request.labels.*.name) }}
 ```
@@ -147,7 +191,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-preview.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-preview.yml@v3
 ```
 
 This contract is smaller than the master one: **no inputs or secrets**, and the same
@@ -180,9 +224,10 @@ placeholder, on **every** preview branch rather than just the one you happened t
 
 ### Why there is no build step, and why the run can fail before installing
 
-None of the publish workflows here build explicitly. They all rely on npm's lifecycle hooks —
-`prepare`, `prepack` or `prepublishOnly` — firing during `npm ci` and `npm publish`, so the
-build stays defined by the repo rather than duplicated in shared CI.
+None of the publish workflows here build explicitly. They all rely on the package's lifecycle
+hooks — `prepare`, `prepack` or `prepublishOnly` — firing during install and packing (`npm ci`
+and `npm publish` in `@v2`, `pnpm install` and `pnpm pack` in `@v3`), so the build stays
+defined by the repo rather than duplicated in shared CI.
 
 A check enforces that reliance rather than assuming it, and it lives in the
 `require-build-hook` action rather than inline in each workflow. It was duplicated verbatim in
@@ -200,7 +245,7 @@ to publishing. `automation-commons` was in it and would have published an empty 
 `fetch-graphql-schema` shows how quiet the failure is — `main` and `bin` both point into `lib/`,
 which is gitignored, so a publish without its `prepack` would ship a package whose entry point
 and CLI do not exist. Nothing about the run would say so, which is why this is worth a step that
-cannot pass by accident. It runs before `npm ci` so the run fails in seconds.
+cannot pass by accident. It runs before installing so the run fails in seconds.
 
 `dev` and `canary` are long-lived and re-cut from the default branch by hand, so a hook added
 to the default branch is not present on them until someone merges it across. That is why the
@@ -233,7 +278,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-master.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-master.yml@v3
     with:
       workspace: packages/commons
       labels: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -243,7 +288,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-master.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-master.yml@v3
     with:
       workspace: packages/react-web
       labels: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -294,6 +339,11 @@ Rewriting the manifest alone keeps the sibling resolving through the workspace, 
 the more correct build: it compiles against the source of the commit that produced the pinned
 version, rather than a round-trip through the registry.
 
+In `@v3` the same goes for `pnpm add`, and for the install pnpm runs by itself before
+`pnpm run` once a manifest no longer matches the lockfile. The pin causes exactly that
+mismatch, and design-system's `prepack` is `pnpm run build`, so the workflows turn
+`verifyDepsBeforeRun` off.
+
 Sequence the calls with `needs:` rather than letting them fan out. Three parallel calls would
 race, and the failure is not a clean error: `react-web` would install whatever version of
 `commons` the registry happened to have at that moment.
@@ -329,12 +379,12 @@ permissions:
 
 jobs:
   commons:
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-preview.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-preview.yml@v3
     with:
       workspace: packages/commons
   web:
     needs: commons
-    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-preview.yml@v2
+    uses: sellpy/package-release-actions/.github/workflows/npm-publish-workspace-preview.yml@v3
     with:
       workspace: packages/react-web
       pin-dependency: '@sellpy/design-system-commons@${{ needs.commons.outputs.version }}'
@@ -343,6 +393,15 @@ jobs:
 For native, use `packages/react-native` and a separate concurrency group. Configure npm trusted
 publishing for both packages and each calling workflow. Installation uses `.nvmrc`; publishing
 and its lifecycle hooks use Node 24. The install command appears in the run summary.
+
+### pnpm workspaces
+
+`pnpm pack` replaces `workspace:*` with the sibling's own version, which is the
+`0.0.0-managed` placeholder and does not exist on the registry. In `@v3` both workspace
+workflows fail before packing if any `dependencies`, `optionalDependencies` or
+`peerDependencies` entry still uses `workspace:`, so every such dependency has to be pinned.
+`pin-dependency` takes one package, so a workspace that depends on two siblings cannot be
+published with these workflows yet.
 
 ## Using the label action on its own
 
@@ -384,8 +443,8 @@ use them. Changing the publish workflows does not change the actions pinned at `
 registry read and bump, and the npm auth ordering. That is deliberate and temporary.
 
 They look more alike than they are. The version resolution differs between root and workspace —
-`npm pkg set --workspace`, and the version read back from `package.json` because `npm version`
-prefixes the workspace name in its output — and differs again between master and preview, where
+it runs inside the workspace directory, and the version is read back from `package.json`
+rather than parsed from `npm version`'s output — and differs again between master and preview, where
 the version comes from the commit rather than the registry. Extracting them means choosing one
 shape for three genuinely different behaviours, which is worth doing against a working workspace
 release rather than ahead of one.
